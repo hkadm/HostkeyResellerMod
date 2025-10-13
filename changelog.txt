@@ -1,3 +1,11 @@
+2025-09-16
+    Added constant to control RU locations support
+2025-09-01
+    Added proper transaction management to prevent hanging MySQL transactions during import
+2025-08-01
+    Added validation in hooks to prevent processing non-Hostkey services
+2025-07-30
+    Fixed Control Panel not working during automatic product deployment
 2025-01-16
     `Hostkey old product` group is not used animore
     Saving import settings
