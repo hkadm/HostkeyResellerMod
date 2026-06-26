@@ -1,3 +1,5 @@
+2026-06-26
+    Control panel: render with existing API key even when Invoice ID is empty
 2026-06-10
     Update base prices of existing products when importing presets
 2026-05-12
