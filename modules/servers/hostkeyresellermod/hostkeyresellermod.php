@@ -57,12 +57,12 @@ function hostkeyresellermod_ClientArea(array $params)
                 $invoiceId = $value;
             }
         }
-        if (!$invoiceId) {
+        if (!$apiKey && !$invoiceId) {
             logModuleCall(
                 HostkeyResellerModConstants::HOSTKEYRESELLERMOD_MODULE_NAME,
                 'clientarea',
                 json_encode($params),
-                'invoiceId is empty'
+                'No API key and Invoice ID is empty'
             );
             return [
                 'templatefile' => 'error.tpl',
@@ -78,7 +78,7 @@ function hostkeyresellermod_ClientArea(array $params)
             $hosting['id'],
             HostkeyResellerModConstants::CUSTOM_FIELD_PRESET_ID
         );
-        if (!$hostServerId) {
+        if (!$hostServerId && $invoiceId) {
             $hostServerId = HostkeyResellerModLib::getServerIdByInvoiceId($invoiceId, $location, $hosting['id']);
             if ($hostServerId) {
                 HostkeyResellerModLib::addCustomFieldValue(
@@ -90,7 +90,7 @@ function hostkeyresellermod_ClientArea(array $params)
             }
         }
         $serverStatus = $params['model']['domainstatus'];
-        if (!$invoiceId && $params['model']['orderid']) {
+        if (!$apiKey && !$invoiceId && $params['model']['orderid']) {
             $order = HostkeyResellerModLib::getEntityById('tblorders', $params['model']['orderid']);
             $invoiceIdBilling = $order['invoicenum'];
             if ($invoiceIdBilling) {
@@ -133,7 +133,10 @@ function hostkeyresellermod_ClientArea(array $params)
                 }
             }
         }
-        $hostServerData = HostkeyResellerModLib::getServerData($hostServerId);
+        $hostServerData = false;
+        if ($hostServerId) {
+            $hostServerData = HostkeyResellerModLib::getServerData($hostServerId);
+        }
 //        if (!$hostServerData && ($params['status'] == HostkeyResellerModConstants::PL_HOSTING_STATUS_ACTIVE)) {
 //            HostkeyResellerModLib::setHostingStatus($hosting['id'], HostkeyResellerModConstants::PL_HOSTING_STATUS_SUSPENDED);
 //        } else {
