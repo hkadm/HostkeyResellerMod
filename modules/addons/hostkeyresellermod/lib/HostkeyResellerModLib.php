@@ -23,6 +23,7 @@ class HostkeyResellerModLib
     protected static $currency;
     protected static $round;
     protected static $template;
+    protected static $sort = 'price_asc';
     protected static $currencies = null;
 
     public static function debug($params = null, $suffix = null)
@@ -117,7 +118,7 @@ class HostkeyResellerModLib
         }
     }
 
-    public static function saveImportSettings($groupToImport, $markup, $currency, $round, $template = 0)
+    public static function saveImportSettings($groupToImport, $markup, $currency, $round, $template = 0, $sort = 0)
     {
         $importSettingsRaw = self::getEntityByCondition(HostkeyResellerModConstants::HOSTKEYRESELLERMOD_IMPORT_SETTINGS_TABLE_NAME);
         $importSettings = [];
@@ -135,6 +136,10 @@ class HostkeyResellerModLib
         if (isset($importSettings['template'])) {
             $importSettings['template']['active'] = 1;
             $importSettings['template']['amount'] = $template;
+        }
+        if (isset($importSettings['sort'])) {
+            $importSettings['sort']['active'] = 1;
+            $importSettings['sort']['amount'] = $sort;
         }
         $updateQuery = 'UPDATE `' . HostkeyResellerModConstants::HOSTKEYRESELLERMOD_IMPORT_SETTINGS_TABLE_NAME . '` SET `active` = ?, `amount` = ?, `currency` = ? WHERE `id` = ?';
         $pdo = self::getPdo();
@@ -155,6 +160,15 @@ class HostkeyResellerModLib
                 'params' => is_string($params) ? $params : json_encode($params),
                 'response' => $response,
             ]);
+            
+            logModuleCall(
+                'hostkeyresellermod',
+                $module . '.' . $action,
+                $params,
+                $response,
+                '',
+                ['token', 'apikey', 'api_key', 'password', 'root_pass']
+            );
         }
     }
 
@@ -236,18 +250,27 @@ class HostkeyResellerModLib
 
     protected static function getCurrencyToImport(): string
     {
-        $apiUrlSetting = self::getModuleConfig('apiurl');
-        $apiUrl = $apiUrlSetting['value'];
-        $domain = explode('.', parse_url($apiUrl, PHP_URL_HOST));
-        $domainFirst = end($domain);
-        switch ($domainFirst) {
-            case 'ru':
-                return 'RUB';
-            case 'com':
-                return 'EUR';
-            default:
-                return 'USD';
+        try {
+            $clientInfo = self::getClientInfo();
+            if (is_array($clientInfo) && !empty($clientInfo['currency_code'])) {
+                $resellerCurrency = strtoupper($clientInfo['currency_code']);
+                
+                $whmcsCurrencies = self::getCurrencies()['list'] ?? [];
+                if (isset($whmcsCurrencies[$resellerCurrency])) {
+                    return $resellerCurrency;
+                }
+                logActivity('HostkeyResellerMod: Reseller currency ' . $resellerCurrency . ' is not configured in WHMCS, using default currency');
+            }
+        } catch (\Exception $e) {
+            // Fall through to default currency
         }
+        
+        $currencies = self::getCurrencies();
+        if (!empty($currencies['default'])) {
+            return $currencies['default'];
+        }
+        
+        self::error('Unable to determine currency: no reseller currency from API and no default currency in WHMCS');
     }
 
     /**
@@ -318,13 +341,50 @@ class HostkeyResellerModLib
         return ($price1 <=> $price2);
     }
 
-    public static function loadPresetsIntoDb($presets, $groupToImport, $markup, $currency, $round, $template)
+    public static function pSortDesc($pr1, $pr2): int
+    {
+        return self::pSort($pr2, $pr1);
+    }
+
+    public static function nSort($pr1, $pr2): int
+    {
+        return strcasecmp($pr1['name'] ?? '', $pr2['name'] ?? '');
+    }
+
+    public static function nSortDesc($pr1, $pr2): int
+    {
+        return self::nSort($pr2, $pr1);
+    }
+
+    public static function sortPresets(array &$presets, string $sortType): void
+    {
+        switch ($sortType) {
+            case 'price_asc':
+                usort($presets, [self::class, 'pSort']);
+                break;
+            case 'price_desc':
+                usort($presets, [self::class, 'pSortDesc']);
+                break;
+            case 'name_asc':
+                usort($presets, [self::class, 'nSort']);
+                break;
+            case 'name_desc':
+                usort($presets, [self::class, 'nSortDesc']);
+                break;
+            case 'none':
+            default:
+                break;
+        }
+    }
+
+    public static function loadPresetsIntoDb($presets, $groupToImport, $markup, $currency, $round, $template, $sort = 0)
     {
         self::$loadingMode = true;
         self::$markup = $markup;
         self::$currency = $currency;
         self::$round = $round;
         self::$template = $template ?? 0;
+        self::$sort = HostkeyResellerModConstants::getSortKeyByIndex((int)$sort);
         if (!self::$currencies) {
             self::$currencies = self::getCurrencies()['list'];
         }
@@ -342,9 +402,11 @@ class HostkeyResellerModLib
                 $oldPresets[$row['name']] = $row['id'];
             }
             $isConsole = HostkeyResellerModLib::isConsole();
-            usort($presets, [self::class, 'pSort']);
+            self::sortPresets($presets, self::$sort);
             
             $processedCount = 0;
+            $orderCounters = [];
+            $inactivePresetProductIds = [];
             foreach ($presets as $presetInfo) {
             if (!isset($presetInfo['OS'])) {
                 $presetInfo['OS'] = [];
@@ -366,7 +428,11 @@ class HostkeyResellerModLib
                 continue;
             }
             $presetInfo['group'] = $group;
-            $locations = explode(',', $presetInfo['locations']);
+            if (!isset($presetInfo['price']) || empty($presetInfo['price'])) {
+                continue;
+            }
+            
+            $locations = array_keys($presetInfo['price']);
 
             // Filtering RU locations depending on the setting
             if (!HostkeyResellerModConstants::ENABLE_RU_LOCATIONS) {
@@ -384,10 +450,20 @@ class HostkeyResellerModLib
             
             foreach ($locations as $location) {
                 $presetInfo['nameByLocation'] = $presetInfo['name'] . ' (' . $location . ')';
+
+                $groupKey = $location . '_' . $group;
+                if (!isset($orderCounters[$groupKey])) {
+                    $orderCounters[$groupKey] = 0;
+                }
+                $orderCounters[$groupKey]++;
+                
                 $configGroupIhsoId = self::checkConfigGroup(
                     $presetInfo['nameByLocation'] . HostkeyResellerModConstants::CONFIG_GROUP_SERVER_OPTIONS_SUFFIX
                 );
-                $productId = self::checkProduct($presetInfo, $location);
+                $productId = self::checkProduct($presetInfo, $location, $orderCounters[$groupKey]);
+                if (empty($presetInfo['active'])) {
+                    $inactivePresetProductIds[] = $productId;
+                }
                 self::addProductConfigLink($productId, $configGroupIhsoId);
                 self::clearProductConfigOptions(
                     $presetInfo,
@@ -447,19 +523,37 @@ class HostkeyResellerModLib
                 }
             }
         }
-        $queryToClean = 'UPDATE `tblproducts` SET `hidden` = 0';
-        $pdo->prepare($queryToClean)->execute();
-        if (count($oldPresets) > 0) {
-            $queryToClean = 'UPDATE `tblproducts` SET `hidden` = 1 WHERE `id` IN (' . implode(
-                    ',',
-                    array_values($oldPresets)
-                ) . ')';
-            $pdo->prepare($queryToClean)->execute();
+        $moduleType = HostkeyResellerModConstants::HOSTKEYRESELLERMOD_MODULE_NAME;
+        $pdo->prepare('UPDATE `tblproducts` SET `hidden` = 0, `retired` = 0 WHERE `servertype` = ?')
+            ->execute([$moduleType]);
+
+        $candidatesToRemove = array_values(array_unique(array_merge(
+            array_values($oldPresets),
+            $inactivePresetProductIds
+        )));
+
+        if (count($candidatesToRemove) > 0) {
+            $idsWithActiveHostings = self::getProductIdsWithActiveHostings($candidatesToRemove);
+            $idsToHide = array_values(array_diff($candidatesToRemove, $idsWithActiveHostings));
+
+            if (count($idsWithActiveHostings) > 0) {
+                $placeholders = implode(',', array_fill(0, count($idsWithActiveHostings), '?'));
+                $pdo->prepare('UPDATE `tblproducts` SET `retired` = 1 WHERE `id` IN (' . $placeholders . ')')
+                    ->execute(array_values($idsWithActiveHostings));
+            }
+            if (count($idsToHide) > 0) {
+                $placeholders = implode(',', array_fill(0, count($idsToHide), '?'));
+                $pdo->prepare('UPDATE `tblproducts` SET `hidden` = 1 WHERE `id` IN (' . $placeholders . ')')
+                    ->execute(array_values($idsToHide));
+            }
         }
         $queryGroupUpdate = 'UPDATE `tblproductgroups` SET `hidden` = ? WHERE `id` = ?';
         $stmtGroupUpdate = $pdo->prepare($queryGroupUpdate);
         foreach (self::$productGroups as $group) {
-            $count = self::getCountByCondition('tblproducts', ['gid' => $group['id'], 'hidden' => 0]);
+            $count = self::getCountByCondition(
+                'tblproducts',
+                ['gid' => $group['id'], 'hidden' => 0, 'retired' => 0]
+            );
             if (($count == 0) || ($group['hidden'] == '1')) {
                 $stmtGroupUpdate->execute(['1', $group['id']]);
             } else {
@@ -516,7 +610,7 @@ class HostkeyResellerModLib
         return $groupId;
     }
 
-    public static function checkProduct($presetInfo, $location)
+    public static function checkProduct($presetInfo, $location, $order = 0)
     {
         $pdo = self::getPdo();
         $options = [
@@ -534,13 +628,13 @@ class HostkeyResellerModLib
         $product = $stmtSelect->fetch(PDO::FETCH_ASSOC);
         if ($product) {
             $productId = $product['id'];
-            $newProduct = self::fillProductFields($presetInfo, $location);
+            $newProduct = self::fillProductFields($presetInfo, $location, $order);
             $newFields = [];
             $newValues = [];
             foreach ($product as $field => $value) {
                 if (isset($newProduct[$field]) && ($newProduct[$field] != $value)) {
                     $newFields[] = '`' . $field . '`=?';
-                    $newValues[] = $value;
+                    $newValues[] = $newProduct[$field];
                 }
             }
             if ($newFields) {
@@ -549,17 +643,17 @@ class HostkeyResellerModLib
                 $pdo->prepare($sql)->execute(array_values($newValues));
             }
         } else {
-            $productId = self::addProduct($presetInfo, $location);
+            $productId = self::addProduct($presetInfo, $location, $order);
             self::addProductSlug($presetInfo, $productId, $location);
-            if (isset($presetInfo['price'][$location])) {
-                self::addPricing(
-                    $presetInfo['group'],
-                    $productId,
-                    (array)$presetInfo['price'][$location],
-                    true,
-                    'product'
-                );
-            }
+        }
+        if (isset($presetInfo['price'][$location])) {
+            self::addPricing(
+                $presetInfo['group'],
+                $productId,
+                (array)$presetInfo['price'][$location],
+                true,
+                'product'
+            );
         }
         return $productId;
     }
@@ -739,9 +833,10 @@ class HostkeyResellerModLib
         return $fieldValues;
     }
 
-    public static function fillProductFields($presetInfo, $location): array
+    public static function fillProductFields($presetInfo, $location, $order = 0): array
     {
         $fields = self::getDefaultProductFields();
+        $fields['order'] = $order;
         $productGroup = self::getProductGroup($presetInfo, $location);
         $description = [];
         if (isset($presetInfo['cpu_name'])) {
@@ -807,12 +902,12 @@ class HostkeyResellerModLib
         self::getPdo()->prepare($query)->execute(array_values($info));
     }
 
-    public static function addProduct($presetInfo, $location)
+    public static function addProduct($presetInfo, $location, $order = 0)
     {
         static $sql = false;
         static $stmt = false;
         $pdo = self::getPdo();
-        $columns = self::fillProductFields($presetInfo, $location);
+        $columns = self::fillProductFields($presetInfo, $location, $order);
         if (!$sql) {
             $sql = self::makeInsertInto('tblproducts', $columns);
             $stmt = $pdo->prepare($sql);
@@ -1292,19 +1387,12 @@ class HostkeyResellerModLib
     public static function out(): string
     {
         $currenciesToOut = ['%'];
-        $apiUrl = self::getModuleSettings('apiurl');
-        $apiHost = parse_url($apiUrl, PHP_URL_HOST);
-        $apiHostArr = explode('.', $apiHost);
-        $domainFirstLevel = strtolower($apiHostArr[count($apiHostArr) - 1]);
-        switch ($domainFirstLevel) {
-            case 'com':
-                $currenciesToOut[] = 'USD';
-                $currenciesToOut[] = 'EUR';
-                break;
-            case 'ru':
-                $currenciesToOut[] = 'RUB';
-                break;
+        try {
+            $currenciesToOut[] = self::getCurrencyToImport();
+        } catch (\Exception $e) {
+            // If currency detection fails, continue without reseller currency
         }
+        
         $currenciesHere = self::getManyEntityesByCondition('tblcurrencies');
         foreach ($currenciesHere as $currency) {
             if (!in_array($currency['code'], $currenciesToOut)) {
@@ -1318,6 +1406,7 @@ class HostkeyResellerModLib
         self::checkImportSettingsTable();
         $importSettings = self::getEntityByCondition(HostkeyResellerModConstants::HOSTKEYRESELLERMOD_IMPORT_SETTINGS_TABLE_NAME);
         $templateValue = 0;
+        $sortValue = 0;
         foreach ($importSettings as $setting) {
             if ($setting['group'] == 'round') {
                 $roundSelect = '<select class="form-control input-inline input-100" name="r">';
@@ -1328,6 +1417,8 @@ class HostkeyResellerModLib
                 $roundSelect .= '</select>';
             } elseif ($setting['group'] == 'template') {
                 $templateValue = $setting['amount'];
+            } elseif ($setting['group'] == 'sort') {
+                $sortValue = (int)$setting['amount'];
             } else {
                 $out .= '<tr>';
                 $s = $setting['active'] == '1' ? ' checked="checked"' : '';
@@ -1371,6 +1462,16 @@ class HostkeyResellerModLib
         }
 
         $out .= '</td>';
+        $out .= '</tr>';
+        $out .= '<tr>';
+        $out .= '<td class="fieldarea">Product sorting</td>';
+        $sortSelect = '<select class="form-control input-inline input-100" name="s">';
+        foreach (HostkeyResellerModConstants::getSortOptions() as $code => $text) {
+            $selected = $sortValue == $code ? ' selected' : '';
+            $sortSelect .= '<option value="' . $code . '"' . $selected . '>' . $text . '</option>';
+        }
+        $sortSelect .= '</select>';
+        $out .= '<td class="fieldarea">' . $sortSelect . '</td>';
         $out .= '</tr></tbody></table>';
         $out .= '<button type="submit" class="btn btn-success">Import products/Adjust prices</button>';
         $out .= '</form>';
@@ -1468,6 +1569,21 @@ class HostkeyResellerModLib
         $stmt = $pdo->prepare($query);
         $stmt->execute(array_values($condition));
         return $stmt->fetchColumn();
+    }
+
+    public static function getProductIdsWithActiveHostings(array $productIds): array
+    {
+        if (empty($productIds)) {
+            return [];
+        }
+        $pdo = self::getPdo();
+        $placeholders = implode(',', array_fill(0, count($productIds), '?'));
+        $sql = 'SELECT DISTINCT `packageid` FROM `tblhosting` '
+            . 'WHERE `packageid` IN (' . $placeholders . ') '
+            . 'AND `domainstatus` NOT IN (\'Terminated\', \'Cancelled\', \'Fraud\')';
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute(array_values($productIds));
+        return $stmt->fetchAll(PDO::FETCH_COLUMN);
     }
 
     public static function getModuleSettings($name = null)
@@ -1569,6 +1685,32 @@ class HostkeyResellerModLib
         return $matches;
     }
 
+    public static function validatePassword(string $password): ?string
+    {
+        if (strlen($password) < 8 || strlen($password) > 30) {
+            return 'Password must be between 8 and 30 characters long.';
+        }
+        if (!preg_match('/^[A-Za-z0-9%\-_+]+$/', $password)) {
+            return 'Password contains invalid characters. Allowed: letters, digits, %, -, _, +';
+        }
+        if (!preg_match('/[A-Z]/', $password)) {
+            return 'Password must contain at least one uppercase letter.';
+        }
+        if (!preg_match('/[a-z]/', $password)) {
+            return 'Password must contain at least one lowercase letter.';
+        }
+        if (!preg_match('/[0-9]/', $password)) {
+            return 'Password must contain at least one digit.';
+        }
+        if (!preg_match('/[%\-_+]/', $password)) {
+            return 'Password must contain at least one special character (%, -, _, +).';
+        }
+        if (preg_match('/^[%\-_+]/', $password)) {
+            return 'Password must not start with a special character.';
+        }
+        return null;
+    }
+
     public static function makePassword(): string
     {
         $length = HostkeyResellerModConstants::PASSWORD_LENGTH;
@@ -1600,10 +1742,28 @@ class HostkeyResellerModLib
         $order = self::getEntityByCondition('tblorders', ['invoiceid' => $invoiceId]);
         $hosting = self::getEntityByCondition('tblhosting', ['orderid' => $order['id']]);
         $product = self::getEntityById('tblproducts', $hosting['packageid']);
+        
+        $currency_code = null;
+        
+        if (!empty($hosting['userid'])) {
+            $client = self::getEntityById('tblclients', $hosting['userid']);
+            if (!empty($client['currency'])) {
+                $currency = self::getEntityById('tblcurrencies', $client['currency']);
+                if (!empty($currency['code'])) {
+                    $currency_code = $currency['code'];
+                }
+            }
+        }
+        
+        if (empty($currency_code)) {
+            self::error('Unable to determine currency for client ' . ($hosting['userid'] ?? 'unknown') . ' in invoice ' . $invoiceId . '.');
+        }
+        
         $location = $product['configoption' . self::getNumberConfigOptionByName('location')];
         $params['hosting'] = $hosting['id'];
         $params['password'] = decrypt($hosting['password']);
         $params['model']['client']['email'] = self::getClientInfo()['email'];
+        $params['model']['currency'] = $currency_code;
         $params['model']['billingcycle'] = $hosting['billingcycle'];
         $params['configoptions'] = [];
         $hostingOptions = self::getEntityByCondition('tblhostingconfigoptions', ['relid' => $hosting['id']]);
@@ -1657,6 +1817,7 @@ class HostkeyResellerModLib
             'deploy_period' => strtolower($params['model']['billingcycle']),
             'deploy_notify' => '1',
             'email' => $params['model']['client']['email'] ?? '',
+            'currency_code' => strtoupper($params['model']['currency']),
             'os_id' => $osId,
             'root_pass' => $params['password'],
             'hostname' => $params['model']['domain'],
@@ -1678,7 +1839,18 @@ class HostkeyResellerModLib
      */
     public static function orderInstance($paramsToCall)
     {
-        return self::makeInvapiCall($paramsToCall, 'eq', 'order_instance');
+        $result = self::makeInvapiCall($paramsToCall, 'eq', 'order_instance');
+        
+        if (!$result) {
+            self::error('Order instance failed: Empty response from invapi');
+        }
+        
+        if (isset($result['result']) && !in_array($result['result'], ['OK', 'success'])) {
+            $errorMessage = $result['message'] ?? $result['error'] ?? 'Unknown error';
+            self::error('Order instance failed: ' . $errorMessage);
+        }
+        
+        return $result;
     }
 
     /**
@@ -1763,8 +1935,9 @@ class HostkeyResellerModLib
             if ($r && $r['invoice']) {
                 HostkeyResellerModLib::addInvoiceId($invoiceId, $r['invoice']);
                 HostkeyResellerModLib::payInvoice($r['invoice']);
+                return $r['invoice'];
             }
-            return $r['invoice'];
+            return 0;
         }
         return 0;
     }
@@ -1818,9 +1991,15 @@ class HostkeyResellerModLib
     }
 
     /**
+     * Get server ID by invoice ID
+     *
+     * @param int|string $invoiceId Invoice ID in HOSTKEY billing
+     * @param string $location Billing location
+     * @param int|null $billingId WHMCS hosting/service ID (relid) to match specific item in multi-item invoices
+     * @return int Server ID or 0 if not found
      * @throws HostkeyResellerModException
      */
-    public static function getServerIdByInvoiceId($invoiceId, $location): int
+    public static function getServerIdByInvoiceId($invoiceId, $location, $billingId = null): int
     {
         $params = [
             'action' => 'get_invoice',
@@ -1831,7 +2010,19 @@ class HostkeyResellerModLib
         $invoiceInfo = self::makeInvapiCall($params, 'whmcs', 'get_invoice');
         $ret = -1;
         if (($invoiceInfo['result'] == 'OK') && (count($invoiceInfo['items']['item']) > 0)) {
-            $ret = intval($invoiceInfo['items']['item'][0]['inv_id']);
+            // If billingId provided, find matching item by relid
+            if ($billingId !== null) {
+                foreach ($invoiceInfo['items']['item'] as $item) {
+                    if (isset($item['relid']) && intval($item['relid']) === intval($billingId)) {
+                        $ret = intval($item['inv_id']);
+                        break;
+                    }
+                }
+            }
+            // Fallback to first item if no match found or billingId not provided
+            if ($ret === -1) {
+                $ret = intval($invoiceInfo['items']['item'][0]['inv_id']);
+            }
         }
         return max($ret, 0);
     }
@@ -1949,7 +2140,7 @@ class HostkeyResellerModLib
         );
         $invoice = $invoiceRow['value'];
         $location = self::getLocation($hostingId);
-        $serverId = self::getServerIdByInvoiceId($invoice, $location);
+        $serverId = self::getServerIdByInvoiceId($invoice, $location, $hostingId);
 
         $invapiType = $types[$type];
         $paramsToCall = [
@@ -2019,7 +2210,7 @@ class HostkeyResellerModLib
                 'sethostingstatus' => false,
             ];
             $location = HostkeyResellerModLib::getLocation($hostingId);
-            $serverId = HostkeyResellerModLib::getServerIdByInvoiceId($invoiceIdExt, $location);
+            $serverId = HostkeyResellerModLib::getServerIdByInvoiceId($invoiceIdExt, $location, $hostingId);
             if ($serverId > 0) {
                 $ret['server'] = true;
                 $apiKey = HostkeyResellerModLib::addApiKey(

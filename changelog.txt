@@ -1,3 +1,29 @@
+2026-06-26
+    Control panel: render with existing API key even when Invoice ID is empty
+2026-06-10
+    Update base prices of existing products when importing presets
+2026-05-12
+    Do not hide active products when importing presets
+2026-03-30
+    Added root password validation at checkout
+2026-03-19
+    Fixed controlpanel iframe url
+2025-12-09
+    Fixed currency determine
+2025-12-09
+    Fixed multi-item invoice processing
+2025-12-04
+    Added invapi errors handle
+2025-11-17
+    Added 'currency_code' parameter to makeOrder
+2025-11-13
+    Added API logging to standard WHMCS Module Log for easier access
+2025-11-11
+    Import only products with servers in stock
+2025-11-07
+    Control panel URL now depends on API URL region
+2025-10-20
+    Fixed control panel iframe url
 2025-09-16
     Added constant to control RU locations support
 2025-09-01

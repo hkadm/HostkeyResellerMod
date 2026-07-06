@@ -57,14 +57,19 @@ function hostkeyresellermod_ClientArea(array $params)
                 $invoiceId = $value;
             }
         }
-        if (!$invoiceId) {
+        if (!$apiKey && !$invoiceId) {
             logModuleCall(
                 HostkeyResellerModConstants::HOSTKEYRESELLERMOD_MODULE_NAME,
                 'clientarea',
                 json_encode($params),
-                'invoiceId is empty'
+                'No API key and Invoice ID is empty'
             );
-            return;
+            return [
+                'templatefile' => 'error.tpl',
+                'vars' => [
+                    'error' => 'Server provisioning failed. Please contact support.',
+                ],
+            ];
         }
         $orderId = $params['model']['orderid'];
         $hosting = HostkeyResellerModLib::getEntityByCondition('tblhosting', ['orderid' => $orderId]);
@@ -73,8 +78,8 @@ function hostkeyresellermod_ClientArea(array $params)
             $hosting['id'],
             HostkeyResellerModConstants::CUSTOM_FIELD_PRESET_ID
         );
-        if (!$hostServerId) {
-            $hostServerId = HostkeyResellerModLib::getServerIdByInvoiceId($invoiceId, $location);
+        if (!$hostServerId && $invoiceId) {
+            $hostServerId = HostkeyResellerModLib::getServerIdByInvoiceId($invoiceId, $location, $hosting['id']);
             if ($hostServerId) {
                 HostkeyResellerModLib::addCustomFieldValue(
                     $hosting['packageid'],
@@ -85,7 +90,7 @@ function hostkeyresellermod_ClientArea(array $params)
             }
         }
         $serverStatus = $params['model']['domainstatus'];
-        if (!$invoiceId && $params['model']['orderid']) {
+        if (!$apiKey && !$invoiceId && $params['model']['orderid']) {
             $order = HostkeyResellerModLib::getEntityById('tblorders', $params['model']['orderid']);
             $invoiceIdBilling = $order['invoicenum'];
             if ($invoiceIdBilling) {
@@ -108,7 +113,12 @@ function hostkeyresellermod_ClientArea(array $params)
                             json_encode($params),
                             'No apikey'
                         );
-                        return;
+                        return [
+                            'templatefile' => 'error.tpl',
+                            'vars' => [
+                                'error' => 'Unable to generate API key for your server. Please contact support.',
+                            ],
+                        ];
                     }
                     HostkeyResellerModLib::addCustomFieldValue(
                         $packageid,
@@ -123,7 +133,10 @@ function hostkeyresellermod_ClientArea(array $params)
                 }
             }
         }
-        $hostServerData = HostkeyResellerModLib::getServerData($hostServerId);
+        $hostServerData = false;
+        if ($hostServerId) {
+            $hostServerData = HostkeyResellerModLib::getServerData($hostServerId);
+        }
 //        if (!$hostServerData && ($params['status'] == HostkeyResellerModConstants::PL_HOSTING_STATUS_ACTIVE)) {
 //            HostkeyResellerModLib::setHostingStatus($hosting['id'], HostkeyResellerModConstants::PL_HOSTING_STATUS_SUSPENDED);
 //        } else {
@@ -151,10 +164,19 @@ function hostkeyresellermod_ClientArea(array $params)
             json_encode($params),
             'Apikey received'
         );
+        
+        $settings = HostkeyResellerModLib::getModuleSettings();
+        $apiUrl = $settings['apiurl'] ?? 'https://invapi.hostkey.com/';
+        $parsedUrl = parse_url($apiUrl);
+        $hostParts = explode('.', $parsedUrl['host']);
+        $topLevelDomain = end($hostParts);
+        $panelHost = 'https://panel.hostkey.' . $topLevelDomain . '/';
+        
         return [
             'templatefile' => 'clientarea.tpl',
             'vars' => [
-                'apihost' => HostkeyResellerModLib::getModuleSettings('apiurl'),
+                'apihost' => $panelHost,
+                'apibase' => $parsedUrl['host'],
                 'apikey' => $apiKey,
             ],
         ];

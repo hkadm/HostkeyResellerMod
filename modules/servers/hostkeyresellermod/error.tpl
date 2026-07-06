@@ -1,1 +1,1 @@
-<h3>Error: {error}</h3>
+<h3>Error: {$error}</h3>
